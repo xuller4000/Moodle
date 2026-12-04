@@ -220,6 +220,7 @@ export const TOOLS: Tool[] = [
         offset: { type: "integer", minimum: 0, description: "Startzeichen für lange Texte (Standard 0)" },
         max_chars: { type: "integer", minimum: 1000, maximum: 100000, description: "Maximale Zeichenzahl (Standard 30000)" },
         password: { type: "string", description: "Passwort für passwortgeschützte PDFs (nur wenn nötig)" },
+        raw: { type: "boolean", description: "Rohes HTML des Hauptbereichs statt Text, nur zur Fehlersuche" },
       },
       required: ["url"],
     },
@@ -231,6 +232,10 @@ export const TOOLS: Tool[] = [
       if (external) return text(`Diese Moodle-Aktivität verweist auf eine externe Seite: ${finalUrl}`);
       if (!res.ok) return text(`Moodle antwortete mit HTTP ${res.status} für ${finalUrl}.`);
       if (html === undefined) return readFileResponse(res, finalUrl, offset, maxChars, password);
+      if (args.raw) {
+        const main = parse(html).querySelector("#region-main")?.outerHTML ?? html;
+        return text(`Quelle: ${finalUrl}\n\n${paginate(main.replace(/<svg[\s\S]*?<\/svg>/g, "<svg/>"), offset, maxChars)}`);
+      }
       const page = htmlToText(html, finalUrl);
       return text(`# ${page.title}\nQuelle: ${finalUrl}\n\n${paginate(page.text, offset, maxChars)}`);
     },

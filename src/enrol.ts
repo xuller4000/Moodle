@@ -157,6 +157,8 @@ export const ENROL_TOOLS: Tool[] = [
     },
     async run(m, args, ctx) {
       const courseId = Number(args.course_id);
+      const enrolled = await enrolledCourseIds(m).catch(() => new Set<number>());
+      if (enrolled.has(courseId)) return text(`Du bist in Kurs ${courseId} bereits eingeschrieben.\n${m.base}/course/view.php?id=${courseId}`);
       const page = await loadEnrolPage(m, courseId);
       if (page.alreadyEnrolled) return text(`Du bist in „${page.courseName}“ (Kurs-ID ${courseId}) bereits eingeschrieben.`);
       const forms = selfEnrolForms(page.root, page.finalUrl);
