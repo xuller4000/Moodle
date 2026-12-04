@@ -108,7 +108,7 @@ interface DynamicFormResult {
 
 async function dynamicForm(m: Moodle, formClass: string, formdata: URLSearchParams): Promise<DynamicFormResult> {
   const r = await m.ajax<{ submitted: boolean; html?: string }>("core_form_dynamic_form", {
-    formclass: formClass,
+    form: formClass,
     formdata: formdata.toString(),
   });
   return { submitted: !!r.submitted, html: r.html ?? "" };
