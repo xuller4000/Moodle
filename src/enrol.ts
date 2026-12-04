@@ -1,0 +1,250 @@
+import { HTMLElement, parse } from "node-html-parser";
+import { Moodle } from "./moodle";
+import type { Tool, ToolContent } from "./tools";
+
+const TOKEN_TTL_SECONDS = 15 * 60;
+const SELF_FORM = /_enrol_self_enrol_form$/;
+
+const clean = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
+const text = (t: string): ToolContent[] => [{ type: "text", text: t }];
+
+interface PendingEnrolment {
+  courseId: number;
+  courseName: string;
+  instanceId: string;
+  method: string;
+  needsKey: boolean;
+}
+
+interface SelfEnrolForm {
+  instanceId: string;
+  method: string;
+  needsKey: boolean;
+  action: string;
+  fields: [string, string][];
+}
+
+async function enrolledCourseIds(m: Moodle): Promise<Set<number>> {
+  const data = await m.ajax<{ courses: { id: number }[] }>("core_course_get_enrolled_courses_by_timeline_classification", {
+    offset: 0,
+    limit: 0,
+    classification: "all",
+    sort: "fullname",
+  });
+  return new Set(data.courses.map((c) => c.id));
+}
+
+/** Finds the self-enrolment forms on enrol/index.php, with all fields needed to submit them. */
+export function selfEnrolForms(root: HTMLElement, pageUrl: string): SelfEnrolForm[] {
+  const forms: SelfEnrolForm[] = [];
+  for (const form of root.querySelectorAll("form")) {
+    const inputs = form.querySelectorAll("input");
+    const marker = inputs.find((i) => SELF_FORM.test(i.getAttribute("name") ?? ""));
+    if (!marker) continue;
+    const instanceId =
+      inputs.find((i) => i.getAttribute("name") === "instance")?.getAttribute("value") ??
+      (marker.getAttribute("name") ?? "").match(/^_qf__(\d+)_/)?.[1] ??
+      "";
+    // The method's heading ("Selbsteinschreibung (Teilnehmer/in)") sits in the form's legend or just before it.
+    const legend = clean(form.querySelector("legend")?.text) || clean(form.querySelector("h3, h4")?.text);
+    const fields: [string, string][] = [];
+    for (const i of inputs) {
+      const name = i.getAttribute("name");
+      const type = (i.getAttribute("type") ?? "text").toLowerCase();
+      if (!name || type === "password" || type === "checkbox" || type === "radio") continue;
+      fields.push([name, i.getAttribute("value") ?? ""]);
+    }
+    forms.push({
+      instanceId,
+      method: legend || "Selbsteinschreibung",
+      needsKey: inputs.some((i) => (i.getAttribute("type") ?? "").toLowerCase() === "password"),
+      action: new URL(form.getAttribute("action") || pageUrl, pageUrl).toString(),
+      fields,
+    });
+  }
+  return forms;
+}
+
+async function loadEnrolPage(m: Moodle, courseId: number) {
+  const { res, finalUrl } = await m.fetch(`/enrol/index.php?id=${courseId}`);
+  const html = await res.text();
+  const root = parse(html);
+  const courseName =
+    clean(root.querySelector(".coursebox .coursename")?.text) ||
+    clean(root.querySelector("title")?.text.replace(/\|.*$/, "")) ||
+    `Kurs ${courseId}`;
+  return { root, finalUrl, courseName, alreadyEnrolled: finalUrl.includes("/course/view.php") };
+}
+
+/** Moodle shows form errors next to the field or in a notification box. */
+export function errorMessage(root: HTMLElement): string {
+  const candidates = [
+    ...root.querySelectorAll(".invalid-feedback, .form-control-feedback, .error"),
+    ...root.querySelectorAll(".alert-danger, .alert-warning, .alert-error"),
+  ];
+  return candidates.map((e) => clean(e.text)).find(Boolean) ?? "";
+}
+
+function randomToken(): string {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export const ENROL_TOOLS: Tool[] = [
+  {
+    name: "search_courses",
+    title: "Moodle-Kurse suchen",
+    description:
+      "Durchsucht alle Kurse im HM-Moodle (nicht nur die eigenen) nach Name, Kürzel, Dozent oder Beschreibung. Liefert Kurs-ID, Name, Dozenten, Kursbereich, Einschreibemethoden und ob der Nutzer schon eingeschrieben ist.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Suchbegriff, z. B. „Thermodynamik“ oder ein Dozentenname" },
+        page: { type: "integer", minimum: 1, description: "Ergebnisseite, je 20 Kurse (Standard 1)" },
+      },
+      required: ["query"],
+    },
+    async run(m, args) {
+      const query = String(args.query ?? "").trim();
+      if (!query) return text("Bitte einen Suchbegriff angeben.");
+      const page = Math.max(1, Number(args.page ?? 1));
+      const { res, finalUrl } = await m.fetch(
+        `/course/search.php?search=${encodeURIComponent(query)}&perpage=20&page=${page - 1}`,
+      );
+      const root = parse(await res.text());
+      const boxes = root.querySelectorAll(".coursebox[data-courseid]");
+      if (!boxes.length) return text(`Keine Kurse für „${query}“ gefunden.`);
+      const enrolled = await enrolledCourseIds(m).catch(() => new Set<number>());
+      const total = clean(root.querySelector("#region-main h2, #region-main h3")?.text).match(/(\d+)/)?.[1];
+
+      const lines = boxes.map((box) => {
+        const id = Number(box.getAttribute("data-courseid"));
+        const link = box.querySelector(".coursename a");
+        const name = clean(link?.text);
+        const teachers = box.querySelectorAll(".teachers li").map((li) => clean(li.text).replace(/^[^:]+:\s*/, ""));
+        const category = clean(box.querySelector(".coursecat a")?.text);
+        const methods = [
+          ...new Set(
+            box
+              .querySelectorAll(".enrolmenticons [title], .enrolmenticons img[alt]")
+              .map((e) => clean(e.getAttribute("title") ?? e.getAttribute("alt")))
+              .filter(Boolean),
+          ),
+        ];
+        return [
+          `- **${name}** (Kurs-ID ${id})${enrolled.has(id) ? " · bereits eingeschrieben" : ""}`,
+          teachers.length ? `  Dozent: ${teachers.join(", ")}` : "",
+          category ? `  Bereich: ${category}` : "",
+          methods.length ? `  Einschreibung: ${methods.join(", ")}` : "",
+          `  ${link?.getAttribute("href") ?? `${m.base}/course/view.php?id=${id}`}`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+      });
+      const head = `${total ? `${total} Kurse` : `${boxes.length} Kurse auf dieser Seite`} für „${query}“, Seite ${page}.`;
+      return text(`${head}\nSuche im Browser: ${finalUrl}\n\n${lines.join("\n\n")}`);
+    },
+  },
+  {
+    name: "prepare_enrolment",
+    title: "Einschreibung vorbereiten",
+    description:
+      "Prüft, ob und wie sich der Nutzer in einen Kurs selbst einschreiben kann (mit oder ohne Einschreibekennwort), schreibt aber noch NICHT ein. " +
+      "Liefert einen Bestätigungscode, der 15 Minuten gilt. Danach dem Nutzer Kursname und Methode nennen und seine ausdrückliche Freigabe einholen; erst dann enrol_in_course aufrufen.",
+    inputSchema: {
+      type: "object",
+      properties: { course_id: { type: "integer", description: "Kurs-ID, z. B. aus search_courses" } },
+      required: ["course_id"],
+    },
+    async run(m, args, ctx) {
+      const courseId = Number(args.course_id);
+      const page = await loadEnrolPage(m, courseId);
+      if (page.alreadyEnrolled) return text(`Du bist in „${page.courseName}“ (Kurs-ID ${courseId}) bereits eingeschrieben.`);
+      const forms = selfEnrolForms(page.root, page.finalUrl);
+      if (!forms.length) {
+        const methods = page.root.querySelectorAll("#region-main h3, #region-main h4, #region-main legend").map((h) => clean(h.text));
+        return text(
+          `In „${page.courseName}“ (Kurs-ID ${courseId}) ist keine Selbsteinschreibung möglich.` +
+            (methods.length ? `\nAngezeigte Optionen: ${methods.join(", ")}` : "") +
+            "\nEinschreiben kann dich dann nur die Lehrperson.",
+        );
+      }
+      const form = forms[0];
+      const token = randomToken();
+      const pending: PendingEnrolment = {
+        courseId,
+        courseName: page.courseName,
+        instanceId: form.instanceId,
+        method: form.method,
+        needsKey: form.needsKey,
+      };
+      await ctx.env.MOODLE_KV.put(`enrol:${token}`, JSON.stringify(pending), { expirationTtl: TOKEN_TTL_SECONDS });
+      return text(
+        [
+          `Kurs: ${page.courseName} (Kurs-ID ${courseId})`,
+          `Methode: ${form.method}`,
+          form.needsKey
+            ? "Ein Einschreibekennwort wird benötigt. Der Nutzer muss es nennen (kommt meist von der Lehrperson, z. B. in der ersten Vorlesung)."
+            : "Kein Einschreibekennwort nötig.",
+          `Bestätigungscode: ${token} (15 Minuten gültig)`,
+          "",
+          "Noch NICHT eingeschrieben. Den Nutzer jetzt ausdrücklich fragen, ob er sich in diesen Kurs einschreiben will" +
+            (form.needsKey ? ", und nach dem Kennwort fragen" : "") +
+            ". Nur nach seiner Zustimmung enrol_in_course mit diesem Code aufrufen.",
+        ].join("\n"),
+      );
+    },
+  },
+  {
+    name: "enrol_in_course",
+    title: "In Kurs einschreiben",
+    description:
+      "Schreibt den Nutzer per Selbsteinschreibung in einen Kurs ein. NUR aufrufen, nachdem der Nutzer im Chat ausdrücklich zugestimmt hat, " +
+      "und nur mit dem Bestätigungscode aus prepare_enrolment. Ein Code gilt für genau einen Kurs und kann nur einmal verwendet werden.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        confirmation_token: { type: "string", description: "Bestätigungscode aus prepare_enrolment" },
+        enrolment_key: { type: "string", description: "Einschreibekennwort, falls der Kurs eines verlangt" },
+      },
+      required: ["confirmation_token"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    async run(m, args, ctx) {
+      const key = `enrol:${String(args.confirmation_token ?? "").trim()}`;
+      const pending = await ctx.env.MOODLE_KV.get<PendingEnrolment>(key, "json");
+      if (!pending) {
+        return text("Der Bestätigungscode ist ungültig oder abgelaufen. Bitte zuerst prepare_enrolment aufrufen und die Freigabe neu einholen.");
+      }
+      await ctx.env.MOODLE_KV.delete(key);
+      const enrolmentKey = args.enrolment_key ? String(args.enrolment_key) : "";
+      if (pending.needsKey && !enrolmentKey) {
+        return text(`„${pending.courseName}“ verlangt ein Einschreibekennwort. Bitte den Nutzer danach fragen und die Einschreibung neu vorbereiten.`);
+      }
+
+      // Load the page again for a fresh sesskey and form fields.
+      const page = await loadEnrolPage(m, pending.courseId);
+      if (page.alreadyEnrolled) return text(`Du bist in „${pending.courseName}“ bereits eingeschrieben.`);
+      const form = selfEnrolForms(page.root, page.finalUrl).find((f) => f.instanceId === pending.instanceId);
+      if (!form) return text(`Die Selbsteinschreibung für „${pending.courseName}“ ist nicht mehr verfügbar.`);
+
+      const body = new URLSearchParams(form.fields);
+      if (form.needsKey) body.set("enrolpassword", enrolmentKey);
+      const { res, finalUrl } = await m.fetch(form.action, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+      const html = await res.text();
+
+      const enrolled = await enrolledCourseIds(m).catch(() => null);
+      if (enrolled?.has(pending.courseId) || finalUrl.includes("/course/view.php")) {
+        return text(`Eingeschrieben in „${pending.courseName}“ (Kurs-ID ${pending.courseId}).\n${m.base}/course/view.php?id=${pending.courseId}`);
+      }
+      const error = errorMessage(parse(html));
+      return text(
+        `Die Einschreibung in „${pending.courseName}“ hat nicht geklappt${error ? `: ${error}` : "."}` +
+          (form.needsKey ? "\nVermutlich ist das Einschreibekennwort falsch." : ""),
+      );
+    },
+  },
+];

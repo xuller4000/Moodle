@@ -1,4 +1,5 @@
 import { parse } from "node-html-parser";
+import { ENROL_TOOLS } from "./enrol";
 import { createDownloadLink, DOWNLOAD_TTL_HOURS } from "./download";
 import { extractFile } from "./extract";
 import { findResourceFile, htmlToText } from "./html";
@@ -18,11 +19,13 @@ export interface ToolContext {
   tz: string;
 }
 
-interface Tool {
+export interface Tool {
   name: string;
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** MCP tool hints; tools are read-only unless they override this. */
+  annotations?: Record<string, boolean>;
   run(m: Moodle, args: Record<string, any>, ctx: ToolContext): Promise<ToolContent[]>;
 }
 
@@ -352,4 +355,5 @@ export const TOOLS: Tool[] = [
       );
     },
   },
+  ...ENROL_TOOLS,
 ];

@@ -1,6 +1,6 @@
 # HM Moodle Connector
 
-Ein MCP-Server als Cloudflare Worker, mit dem Claude (claude.ai, Desktop, Mobile) lesend auf das Moodle der Hochschule München zugreifen kann. Er kann Kurse auflisten, den Inhalt eines Kurses anzeigen, Dateien und Seiten lesen und anstehende Abgaben zeigen. Schreiben, Abgeben oder Posten kann er nicht.
+Ein MCP-Server als Cloudflare Worker, mit dem Claude (claude.ai, Desktop, Mobile) lesend auf das Moodle der Hochschule München zugreifen kann. Er kann Kurse auflisten und suchen, den Inhalt eines Kurses anzeigen, Dateien und Seiten lesen, anstehende Abgaben zeigen und dich nach deiner Freigabe in Kurse einschreiben. Abgeben oder Posten kann er nicht.
 
 ## Wie er an Moodle kommt
 
@@ -17,6 +17,9 @@ Die Session wird trotzdem irgendwann ungültig, etwa wenn du dich im Browser bei
 | `open_url` | beliebige Moodle-URL als Text lesen: Dateien (PDF, DOCX, PPTX, XLSX, ODF, Text, Bilder), Seiten, Foren, Aufgaben, Ordner |
 | `get_file` | Datei als Datei holen: Download-Link (24 h gültig) zum Öffnen, Speichern und Drucken, PDFs bis 10 MB zusätzlich direkt angehängt |
 | `upcoming_deadlines` | Abgaben und Termine aus der Zeitleiste, optional pro Kurs |
+| `search_courses` | alle Kurse im HM-Moodle durchsuchen, mit Dozent, Bereich, Einschreibemethoden und ob du schon drin bist |
+| `prepare_enrolment` | prüft, ob Selbsteinschreibung möglich ist und ob ein Kennwort nötig ist, und gibt einen Bestätigungscode aus (15 Minuten gültig), schreibt aber nicht ein |
+| `enrol_in_course` | schreibt dich mit diesem Code (und ggf. Kennwort) ein, die einzige schreibende Aktion |
 | `session_status` | prüft, ob das gespeicherte Cookie noch gilt |
 
 ## Zweiter Connector: Kleinanzeigen
@@ -29,6 +32,12 @@ Derselbe Worker stellt unter `https://moodle-connector.xuller4000.workers.dev/<C
 | `get_listing` | Details einer Anzeige: Preis, Versand, Ort, Datum, Anbieter, Zustand, Beschreibung und die ersten vier Fotos |
 
 Nur lesend, Nachrichten an Verkäufer kann er nicht senden. Kleinanzeigen sperrt viele Rechenzentrums-IPs; von Cloudflare aus funktioniert es derzeit, das kann sich aber ändern. Die Nutzungsbedingungen von Kleinanzeigen untersagen automatisierte Abfragen, für gelegentliche private Suchen ist das Risiko gering.
+
+## Einschreiben nur mit Freigabe
+
+Einschreiben läuft immer in zwei Schritten. `prepare_enrolment` schreibt noch nicht ein, sondern liefert Kursname, Methode und einen Bestätigungscode, der nur für diesen einen Kurs gilt, nach 15 Minuten verfällt und nur einmal funktioniert. Claude soll dich dann fragen und erst nach deinem Ja `enrol_in_course` aufrufen. `enrol_in_course` ist für Claude als schreibendes Tool markiert. Wer ganz sichergehen will, stellt es in claude.ai unter *Einstellungen → Connectors → HM Moodle* auf „Immer nachfragen“. Dann erscheint vor jeder Einschreibung eine Bestätigung, die nur du anklicken kannst.
+
+Ausschreiben kann der Connector nicht. Das geht nur in Moodle selbst (sofern der Kurs es erlaubt) oder über die Lehrperson.
 
 ## Passwortgeschützte PDFs
 

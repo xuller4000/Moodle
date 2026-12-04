@@ -9,6 +9,7 @@ export interface ToolInfo {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: Record<string, boolean>;
 }
 
 export interface ToolResult {
@@ -79,7 +80,7 @@ async function dispatch(msg: RpcRequest, env: Env, origin: string, server: McpSe
           title: t.title,
           description: t.description,
           inputSchema: t.inputSchema,
-          annotations: { title: t.title, readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+          annotations: { title: t.title, readOnlyHint: true, destructiveHint: false, openWorldHint: true, ...t.annotations },
         })),
       });
     case "tools/call": {
@@ -97,11 +98,14 @@ const SETUP_HINT = "auf der Setup-Seite des Connectors eintragen (Connector-URL 
 export const moodleServer: McpServer = {
   info: { name: "hm-moodle", title: "HM Moodle", version: "0.1.0" },
   instructions:
-    "Lesender Zugriff auf das Moodle der Hochschule München. Typischer Ablauf: list_courses, dann get_course_contents " +
+    "Zugriff auf das Moodle der Hochschule München. Typischer Ablauf: list_courses, dann get_course_contents " +
     "mit der Kurs-ID, dann open_url für einzelne Dateien oder Aktivitäten (als Text). Soll der Nutzer die Datei selbst " +
     "bekommen (PDF ansehen, speichern, drucken) oder sind Layout und Abbildungen wichtig, get_file verwenden und den " +
     "Download-Link an den Nutzer weitergeben. Passwortgeschützte PDFs: Passwort beim Nutzer erfragen und als password " +
-    "übergeben. Termine über upcoming_deadlines.",
+    "übergeben. Termine über upcoming_deadlines. Andere Kurse findet search_courses. Einschreiben ist die einzige " +
+    "schreibende Aktion: erst prepare_enrolment, dann dem Nutzer Kurs und Methode nennen und auf seine ausdrückliche " +
+    "Zustimmung warten (ein allgemeiner Auftrag wie „such mir Kurse“ ist keine Zustimmung), erst danach enrol_in_course " +
+    "mit dem Bestätigungscode. Niemals mehrere Kurse auf einmal einschreiben, ohne jeden einzeln freigeben zu lassen.",
   tools: TOOLS,
 
   async call(name, args, env, origin) {
