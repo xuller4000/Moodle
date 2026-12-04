@@ -14,6 +14,8 @@ interface PendingEnrolment {
   instanceId: string;
   method: string;
   needsKey: boolean;
+  /** Set when the course uses the modal dynamic form instead of a static form. */
+  formClass?: string;
 }
 
 interface SelfEnrolForm {
@@ -74,6 +76,65 @@ async function loadEnrolPage(m: Moodle, courseId: number) {
     clean(root.querySelector("title")?.text.replace(/\|.*$/, "")) ||
     `Kurs ${courseId}`;
   return { root, finalUrl, courseName, alreadyEnrolled: finalUrl.includes("/course/view.php") };
+}
+
+interface DynamicSelfEnrol {
+  instanceId: string;
+  method: string;
+  formClass: string;
+}
+
+/** Newer Moodle (and HM) shows self-enrolment as a button that opens a modal "dynamic form" loaded via AJAX. */
+export function dynamicSelfEnrols(root: HTMLElement, courseId: number): DynamicSelfEnrol[] {
+  const out: DynamicSelfEnrol[] = [];
+  for (const box of root.querySelectorAll('.enrol-instance[data-enrol="self"]')) {
+    const button = box.querySelector("[data-form]");
+    const instanceId = box.getAttribute("data-instanceid") ?? button?.getAttribute("data-instance") ?? "";
+    if (!button || !instanceId) continue;
+    if (button.getAttribute("data-id") && button.getAttribute("data-id") !== String(courseId)) continue;
+    out.push({
+      instanceId,
+      method: clean(box.querySelector("h3, h4")?.text) || clean(button.getAttribute("data-title")) || "Selbsteinschreibung",
+      formClass: button.getAttribute("data-form") ?? "enrol_self\\form\\enrol_form",
+    });
+  }
+  return out;
+}
+
+interface DynamicFormResult {
+  submitted: boolean;
+  html: string;
+}
+
+async function dynamicForm(m: Moodle, formClass: string, formdata: URLSearchParams): Promise<DynamicFormResult> {
+  const r = await m.ajax<{ submitted: boolean; html?: string }>("core_form_dynamic_form", {
+    formclass: formClass,
+    formdata: formdata.toString(),
+  });
+  return { submitted: !!r.submitted, html: r.html ?? "" };
+}
+
+/** Hidden/text fields of a rendered form (without password, checkbox, radio and buttons). */
+function formFields(root: HTMLElement): [string, string][] {
+  const fields: [string, string][] = [];
+  for (const i of root.querySelectorAll("input")) {
+    const name = i.getAttribute("name");
+    const type = (i.getAttribute("type") ?? "text").toLowerCase();
+    if (!name || ["password", "checkbox", "radio", "submit", "button"].includes(type)) continue;
+    fields.push([name, i.getAttribute("value") ?? ""]);
+  }
+  return fields;
+}
+
+/** Loads the empty modal form (no _qf__ marker, so Moodle does not process anything). */
+async function loadDynamicForm(m: Moodle, d: DynamicSelfEnrol, courseId: number) {
+  const r = await dynamicForm(m, d.formClass, new URLSearchParams({ id: String(courseId), instance: d.instanceId }));
+  const root = parse(r.html);
+  return {
+    root,
+    fields: formFields(root),
+    needsKey: root.querySelectorAll("input").some((i) => (i.getAttribute("type") ?? "").toLowerCase() === "password"),
+  };
 }
 
 /** Moodle shows form errors next to the field or in a notification box. */
@@ -161,8 +222,16 @@ export const ENROL_TOOLS: Tool[] = [
       if (enrolled.has(courseId)) return text(`Du bist in Kurs ${courseId} bereits eingeschrieben.\n${m.base}/course/view.php?id=${courseId}`);
       const page = await loadEnrolPage(m, courseId);
       if (page.alreadyEnrolled) return text(`Du bist in „${page.courseName}“ (Kurs-ID ${courseId}) bereits eingeschrieben.`);
-      const forms = selfEnrolForms(page.root, page.finalUrl);
-      if (!forms.length) {
+      let found: { instanceId: string; method: string; needsKey: boolean; formClass?: string } | undefined;
+      const dyn = dynamicSelfEnrols(page.root, courseId)[0];
+      if (dyn) {
+        const form = await loadDynamicForm(m, dyn, courseId);
+        found = { instanceId: dyn.instanceId, method: dyn.method, needsKey: form.needsKey, formClass: dyn.formClass };
+      } else {
+        const f = selfEnrolForms(page.root, page.finalUrl)[0];
+        if (f) found = { instanceId: f.instanceId, method: f.method, needsKey: f.needsKey };
+      }
+      if (!found) {
         const methods = page.root.querySelectorAll("#region-main h3, #region-main h4, #region-main legend").map((h) => clean(h.text));
         return text(
           `In „${page.courseName}“ (Kurs-ID ${courseId}) ist keine Selbsteinschreibung möglich.` +
@@ -170,7 +239,7 @@ export const ENROL_TOOLS: Tool[] = [
             "\nEinschreiben kann dich dann nur die Lehrperson.",
         );
       }
-      const form = forms[0];
+      const form = found;
       const token = randomToken();
       const pending: PendingEnrolment = {
         courseId,
@@ -178,6 +247,7 @@ export const ENROL_TOOLS: Tool[] = [
         instanceId: form.instanceId,
         method: form.method,
         needsKey: form.needsKey,
+        formClass: form.formClass,
       };
       await ctx.env.MOODLE_KV.put(`enrol:${token}`, JSON.stringify(pending), { expirationTtl: TOKEN_TTL_SECONDS });
       return text(
@@ -226,26 +296,40 @@ export const ENROL_TOOLS: Tool[] = [
       // Load the page again for a fresh sesskey and form fields.
       const page = await loadEnrolPage(m, pending.courseId);
       if (page.alreadyEnrolled) return text(`Du bist in „${pending.courseName}“ bereits eingeschrieben.`);
-      const form = selfEnrolForms(page.root, page.finalUrl).find((f) => f.instanceId === pending.instanceId);
-      if (!form) return text(`Die Selbsteinschreibung für „${pending.courseName}“ ist nicht mehr verfügbar.`);
-
-      const body = new URLSearchParams(form.fields);
-      if (form.needsKey) body.set("enrolpassword", enrolmentKey);
-      const { res, finalUrl } = await m.fetch(form.action, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: body.toString(),
-      });
-      const html = await res.text();
+      let html = "";
+      let finalUrl = "";
+      let submitted = false;
+      if (pending.formClass) {
+        const dyn = dynamicSelfEnrols(page.root, pending.courseId).find((d) => d.instanceId === pending.instanceId);
+        if (!dyn) return text(`Die Selbsteinschreibung für „${pending.courseName}“ ist nicht mehr verfügbar.`);
+        const form = await loadDynamicForm(m, dyn, pending.courseId);
+        const body = new URLSearchParams(form.fields);
+        if (form.needsKey) body.set("enrolpassword", enrolmentKey);
+        const r = await dynamicForm(m, dyn.formClass, body);
+        submitted = r.submitted;
+        html = r.html;
+      } else {
+        const form = selfEnrolForms(page.root, page.finalUrl).find((f) => f.instanceId === pending.instanceId);
+        if (!form) return text(`Die Selbsteinschreibung für „${pending.courseName}“ ist nicht mehr verfügbar.`);
+        const body = new URLSearchParams(form.fields);
+        if (form.needsKey) body.set("enrolpassword", enrolmentKey);
+        const r = await m.fetch(form.action, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        });
+        html = await r.res.text();
+        finalUrl = r.finalUrl;
+      }
 
       const enrolled = await enrolledCourseIds(m).catch(() => null);
-      if (enrolled?.has(pending.courseId) || finalUrl.includes("/course/view.php")) {
+      if (submitted || enrolled?.has(pending.courseId) || finalUrl.includes("/course/view.php")) {
         return text(`Eingeschrieben in „${pending.courseName}“ (Kurs-ID ${pending.courseId}).\n${m.base}/course/view.php?id=${pending.courseId}`);
       }
       const error = errorMessage(parse(html));
       return text(
         `Die Einschreibung in „${pending.courseName}“ hat nicht geklappt${error ? `: ${error}` : "."}` +
-          (form.needsKey ? "\nVermutlich ist das Einschreibekennwort falsch." : ""),
+          (pending.needsKey ? "\nVermutlich ist das Einschreibekennwort falsch." : ""),
       );
     },
   },
