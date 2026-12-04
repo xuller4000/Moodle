@@ -27,13 +27,36 @@ interface SelfEnrolForm {
 }
 
 async function enrolledCourseIds(m: Moodle): Promise<Set<number>> {
-  const data = await m.ajax<{ courses: { id: number }[] }>("core_course_get_enrolled_courses_by_timeline_classification", {
+  return new Set((await enrolledCourses(m)).keys());
+}
+
+/** Course id → full name for every course the user is enrolled in. */
+async function enrolledCourses(m: Moodle): Promise<Map<number, string>> {
+  const data = await m.ajax<{ courses: { id: number; fullname: string }[] }>("core_course_get_enrolled_courses_by_timeline_classification", {
     offset: 0,
     limit: 0,
     classification: "all",
     sort: "fullname",
   });
-  return new Set(data.courses.map((c) => c.id));
+  return new Map(data.courses.map((c) => [c.id, clean(c.fullname)]));
+}
+
+interface PendingUnenrolment {
+  courseId: number;
+  courseName: string;
+  /** Path of the plugin's unenrolself.php including enrolid, e.g. /enrol/self/unenrolself.php?enrolid=36633 */
+  path: string;
+}
+
+/**
+ * Finds the "Mich aus dem Kurs abmelden" link on the course page. Moodle only shows it when the
+ * enrolment method allows self-unenrolment (normally only self-enrolment).
+ */
+async function findUnenrolPath(m: Moodle, courseId: number): Promise<string | null> {
+  const { res } = await m.fetch(`/course/view.php?id=${courseId}`);
+  const html = (await res.text()).replace(/&amp;/g, "&");
+  const match = html.match(/\/enrol\/([a-z0-9_]+)\/unenrolself\.php\?enrolid=(\d+)/);
+  return match ? `/enrol/${match[1]}/unenrolself.php?enrolid=${match[2]}` : null;
 }
 
 /** Finds the self-enrolment forms on enrol/index.php, with all fields needed to submit them. */
@@ -149,6 +172,102 @@ export function errorMessage(root: HTMLElement): string {
 function randomToken(): string {
   return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+
+const UNENROL_TOOLS: Tool[] = [
+  {
+    name: "prepare_unenrolment",
+    title: "Ausschreibung vorbereiten",
+    description:
+      "Prüft, ob sich der Nutzer selbst aus einem Kurs ausschreiben kann, schreibt aber noch NICHT aus. Liefert einen Bestätigungscode, der 15 Minuten gilt. " +
+      "Danach dem Nutzer den genauen Kursnamen nennen und seine ausdrückliche Freigabe für genau diesen Kurs einholen; erst dann unenrol_from_course aufrufen. " +
+      "Nie auf eigene Initiative verwenden.",
+    inputSchema: {
+      type: "object",
+      properties: { course_id: { type: "integer", description: "Kurs-ID, z. B. aus list_courses" } },
+      required: ["course_id"],
+    },
+    async run(m, args, ctx) {
+      const courseId = Number(args.course_id);
+      const courses = await enrolledCourses(m);
+      const courseName = courses.get(courseId);
+      if (!courseName) return text(`Du bist in Kurs ${courseId} nicht eingeschrieben, es gibt also nichts auszuschreiben.`);
+      const path = await findUnenrolPath(m, courseId);
+      if (!path) {
+        return text(
+          `Aus „${courseName}“ (Kurs-ID ${courseId}) kannst du dich nicht selbst ausschreiben. ` +
+            "Das geht nur bei Selbsteinschreibung; bei manueller Einschreibung oder Einschreibung über das Studiensystem muss das die Lehrperson machen.",
+        );
+      }
+      const token = randomToken();
+      const pending: PendingUnenrolment = { courseId, courseName, path };
+      await ctx.env.MOODLE_KV.put(`unenrol:${token}`, JSON.stringify(pending), { expirationTtl: TOKEN_TTL_SECONDS });
+      return text(
+        [
+          `Kurs: ${courseName} (Kurs-ID ${courseId})`,
+          `Bestätigungscode: ${token} (15 Minuten gültig)`,
+          "",
+          "Noch NICHT ausgeschrieben. Achtung: Beim Ausschreiben können Abgaben, Bewertungen und Forenbeiträge in diesem Kurs für den Nutzer unsichtbar werden " +
+            "oder verloren gehen, und für die erneute Einschreibung braucht er eventuell wieder ein Kennwort.",
+          "Den Nutzer jetzt ausdrücklich fragen, ob er sich aus genau diesem Kurs ausschreiben will. Nur nach seinem klaren Ja unenrol_from_course mit diesem Code aufrufen.",
+        ].join("\n"),
+      );
+    },
+  },
+  {
+    name: "unenrol_from_course",
+    title: "Aus Kurs ausschreiben",
+    description:
+      "Schreibt den Nutzer aus einem Kurs aus. NUR aufrufen, nachdem der Nutzer im Chat ausdrücklich zugestimmt hat, sich aus genau diesem Kurs auszuschreiben, " +
+      "und nur mit dem Bestätigungscode aus prepare_unenrolment. Ein Code gilt für genau einen Kurs und kann nur einmal verwendet werden.",
+    inputSchema: {
+      type: "object",
+      properties: { confirmation_token: { type: "string", description: "Bestätigungscode aus prepare_unenrolment" } },
+      required: ["confirmation_token"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    async run(m, args, ctx) {
+      const key = `unenrol:${String(args.confirmation_token ?? "").trim()}`;
+      const pending = await ctx.env.MOODLE_KV.get<PendingUnenrolment>(key, "json");
+      if (!pending) {
+        return text("Der Bestätigungscode ist ungültig oder abgelaufen. Bitte zuerst prepare_unenrolment aufrufen und die Freigabe neu einholen.");
+      }
+      await ctx.env.MOODLE_KV.delete(key);
+
+      if (!(await enrolledCourseIds(m)).has(pending.courseId)) {
+        return text(`Du bist in „${pending.courseName}“ schon nicht mehr eingeschrieben.`);
+      }
+      // The confirmation page (without confirm=1) changes nothing; its "Weiter" button carries confirm=1 and the sesskey.
+      const { res, finalUrl } = await m.fetch(pending.path);
+      const root = parse(await res.text());
+      const form = root
+        .querySelectorAll("form")
+        .find((f) => f.querySelectorAll("input").some((i) => i.getAttribute("name") === "confirm" && i.getAttribute("value") === "1"));
+      if (!form) return text(`Die Ausschreibung aus „${pending.courseName}“ ist nicht möglich (keine Bestätigungsseite gefunden).`);
+      const action = new URL(form.getAttribute("action") || finalUrl, finalUrl);
+      if (!/\/enrol\/[a-z0-9_]+\/unenrolself\.php$/.test(action.pathname)) {
+        return text(`Unerwartete Bestätigungsseite beim Ausschreiben aus „${pending.courseName}“, abgebrochen.`);
+      }
+      const body = new URLSearchParams(formFields(form));
+      const method = (form.getAttribute("method") ?? "post").toLowerCase();
+      if (method === "get") {
+        for (const [k, v] of body) action.searchParams.set(k, v);
+        await m.fetch(action.toString());
+      } else {
+        await m.fetch(action.toString(), {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        });
+      }
+
+      const still = await enrolledCourseIds(m).catch(() => null);
+      if (still && !still.has(pending.courseId)) return text(`Aus „${pending.courseName}“ (Kurs-ID ${pending.courseId}) ausgeschrieben.`);
+      if (!still) return text(`Ausschreibung aus „${pending.courseName}“ abgeschickt, konnte das Ergebnis aber nicht prüfen. Bitte in Moodle nachsehen.`);
+      return text(`Die Ausschreibung aus „${pending.courseName}“ hat nicht geklappt, du bist weiterhin eingeschrieben.`);
+    },
+  },
+];
 
 export const ENROL_TOOLS: Tool[] = [
   {
@@ -333,4 +452,5 @@ export const ENROL_TOOLS: Tool[] = [
       );
     },
   },
+  ...UNENROL_TOOLS,
 ];

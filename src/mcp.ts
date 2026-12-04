@@ -102,10 +102,13 @@ export const moodleServer: McpServer = {
     "mit der Kurs-ID, dann open_url für einzelne Dateien oder Aktivitäten (als Text). Soll der Nutzer die Datei selbst " +
     "bekommen (PDF ansehen, speichern, drucken) oder sind Layout und Abbildungen wichtig, get_file verwenden und den " +
     "Download-Link an den Nutzer weitergeben. Passwortgeschützte PDFs: Passwort beim Nutzer erfragen und als password " +
-    "übergeben. Termine über upcoming_deadlines. Andere Kurse findet search_courses. Einschreiben ist die einzige " +
-    "schreibende Aktion: erst prepare_enrolment, dann dem Nutzer Kurs und Methode nennen und auf seine ausdrückliche " +
+    "übergeben. Termine über upcoming_deadlines. Andere Kurse findet search_courses. Einschreiben und Ausschreiben sind die einzigen " +
+    "schreibenden Aktionen. Einschreiben: erst prepare_enrolment, dann dem Nutzer Kurs und Methode nennen und auf seine ausdrückliche " +
     "Zustimmung warten (ein allgemeiner Auftrag wie „such mir Kurse“ ist keine Zustimmung), erst danach enrol_in_course " +
-    "mit dem Bestätigungscode. Niemals mehrere Kurse auf einmal einschreiben, ohne jeden einzeln freigeben zu lassen.",
+    "mit dem Bestätigungscode. Niemals mehrere Kurse auf einmal einschreiben, ohne jeden einzeln freigeben zu lassen. " +
+    "Ausschreiben genauso, aber noch vorsichtiger: prepare_unenrolment, dem Nutzer den Kursnamen nennen, auf ein " +
+    "ausdrückliches Ja zu genau diesem Kurs warten, erst dann unenrol_from_course. Nie auf eigene Initiative ausschreiben, " +
+    "auch nicht zum Aufräumen alter Kurse, und nie mehrere Kurse mit einer Freigabe.",
   tools: TOOLS,
 
   async call(name, args, env, origin) {

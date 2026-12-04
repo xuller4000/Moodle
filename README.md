@@ -19,7 +19,9 @@ Die Session wird trotzdem irgendwann ungültig, etwa wenn du dich im Browser bei
 | `upcoming_deadlines` | Abgaben und Termine aus der Zeitleiste, optional pro Kurs |
 | `search_courses` | alle Kurse im HM-Moodle durchsuchen, mit Dozent, Bereich, Einschreibemethoden und ob du schon drin bist |
 | `prepare_enrolment` | prüft, ob Selbsteinschreibung möglich ist und ob ein Kennwort nötig ist, und gibt einen Bestätigungscode aus (15 Minuten gültig), schreibt aber nicht ein |
-| `enrol_in_course` | schreibt dich mit diesem Code (und ggf. Kennwort) ein, die einzige schreibende Aktion |
+| `enrol_in_course` | schreibt dich mit diesem Code (und ggf. Kennwort) ein |
+| `prepare_unenrolment` | prüft, ob du dich aus einem Kurs selbst ausschreiben kannst, und gibt einen Bestätigungscode aus, schreibt aber nicht aus |
+| `unenrol_from_course` | schreibt dich mit diesem Code aus dem Kurs aus |
 | `session_status` | prüft, ob das gespeicherte Cookie noch gilt |
 
 ## Zweiter Connector: Kleinanzeigen
@@ -33,7 +35,7 @@ Derselbe Worker stellt unter `https://moodle-connector.xuller4000.workers.dev/<C
 
 Nur lesend, Nachrichten an Verkäufer kann er nicht senden. Kleinanzeigen sperrt viele Rechenzentrums-IPs; von Cloudflare aus funktioniert es derzeit, das kann sich aber ändern. Die Nutzungsbedingungen von Kleinanzeigen untersagen automatisierte Abfragen, für gelegentliche private Suchen ist das Risiko gering.
 
-## Einschreiben nur mit Freigabe
+## Ein- und Ausschreiben nur mit Freigabe
 
 Einschreiben läuft immer in zwei Schritten. `prepare_enrolment` schreibt noch nicht ein, sondern liefert Kursname, Methode und einen Bestätigungscode, der nur für diesen einen Kurs gilt, nach 15 Minuten verfällt und nur einmal funktioniert. Claude soll dich dann fragen und erst nach deinem Ja `enrol_in_course` aufrufen. `enrol_in_course` ist für Claude als schreibendes Tool markiert. Wer ganz sichergehen will, stellt es in claude.ai unter *Einstellungen → Connectors → HM Moodle* auf „Immer nachfragen“. Dann erscheint vor jeder Einschreibung eine Bestätigung, die nur du anklicken kannst.
 
