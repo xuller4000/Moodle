@@ -39,7 +39,7 @@ Nur lesend, Nachrichten an Verkäufer kann er nicht senden. Kleinanzeigen sperrt
 
 Einschreiben läuft immer in zwei Schritten. `prepare_enrolment` schreibt noch nicht ein, sondern liefert Kursname, Methode und einen Bestätigungscode, der nur für diesen einen Kurs gilt, nach 15 Minuten verfällt und nur einmal funktioniert. Claude soll dich dann fragen und erst nach deinem Ja `enrol_in_course` aufrufen. `enrol_in_course` ist für Claude als schreibendes Tool markiert. Wer ganz sichergehen will, stellt es in claude.ai unter *Einstellungen → Connectors → HM Moodle* auf „Immer nachfragen“. Dann erscheint vor jeder Einschreibung eine Bestätigung, die nur du anklicken kannst.
 
-Ausschreiben kann der Connector nicht. Das geht nur in Moodle selbst (sofern der Kurs es erlaubt) oder über die Lehrperson.
+Ausschreiben funktioniert genauso: `prepare_unenrolment` nennt den Kurs und liefert einen Code, erst nach deinem Ja ruft Claude `unenrol_from_course` auf. Das geht nur bei Kursen, in die du dich selbst eingeschrieben hast; bei manueller Einschreibung bietet Moodle kein Selbst-Abmelden an, dann bleibt nur die Lehrperson. `unenrol_from_course` ist als destruktiv markiert, weil Abgaben und Bewertungen danach für dich unsichtbar werden können. Auch dieses Tool am besten auf „Immer nachfragen“ stellen.
 
 ## Passwortgeschützte PDFs
 
